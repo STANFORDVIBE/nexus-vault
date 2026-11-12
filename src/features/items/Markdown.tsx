@@ -39,7 +39,7 @@ const urlTransform = (url: string) =>
 
 export function Markdown({ children }: { children: string }) {
   return (
-    <div className="markdown text-sm leading-relaxed">
+    <div className="markdown text-sm leading-relaxed" data-selectable>
       <ReactMarkdown components={components} urlTransform={urlTransform} skipHtml>
         {keepBackslashes(children)}
       </ReactMarkdown>
