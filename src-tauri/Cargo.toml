@@ -66,6 +66,13 @@ strip = true
 [dev-dependencies]
 tempfile = "3.27.0"
 
+# Full debug info bloated target/debug to 25 GB; line numbers in panics are enough.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Argon2id with 256 MiB is painfully slow unoptimized; keep `tauri dev` responsive.
 [profile.dev.package.argon2]
 opt-level = 3
