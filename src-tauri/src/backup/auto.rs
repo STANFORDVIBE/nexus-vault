@@ -17,6 +17,8 @@ use crate::database::Database;
 use crate::database::repo;
 
 /// Plaintext `settings` key with the time of the last automatic copy (per vault).
+const FILE_KEY: &str = "last_auto_backup_file";
+const HASH_KEY: &str = "last_auto_backup_sha256";
 const LAST_KEY: &str = "last_auto_backup_at";
 /// When the vault was last checked, whether or not that produced a copy.
 const CHECKED_KEY: &str = "last_auto_backup_check_at";
@@ -106,12 +108,38 @@ pub fn list(folder: &Path, prefix: &str) -> Vec<PathBuf> {
     files
 }
 
+fn checksum(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    use std::io::Read;
+    let mut buffer = [0; 16384];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hex::encode(&hash.finalize()))
+}
+
+fn last_intact(db: &Database, folder: &Path, prefix: &str) -> bool {
+    let (Some(name), Some(expected)) = (setting(db, FILE_KEY), setting(db, HASH_KEY)) else {
+        return false;
+    };
+    list(folder, prefix).iter().any(|path| {
+        path.file_name().and_then(|n| n.to_str()) == Some(&name)
+            && checksum(path).is_ok_and(|hash| hash == expected)
+    })
+}
+
 /// Deletes the oldest automatic copies beyond `keep`. Returns how many were removed.
-pub fn rotate(folder: &Path, prefix: &str, keep: usize) -> usize {
+fn rotate(folder: &Path, prefix: &str, keep: usize, latest: &Path) -> usize {
     let files = list(folder, prefix);
     let excess = files.len().saturating_sub(keep);
     files
         .iter()
+        .filter(|p| p.as_path() != latest)
         .take(excess)
         .filter(|p| fs::remove_file(p).is_ok())
         .count()
@@ -142,26 +170,33 @@ pub fn run(
     force: bool,
 ) -> AppResult<Option<PathBuf>> {
     let current = fingerprint(db)?;
-    let unchanged = setting(db, FINGERPRINT_KEY).as_deref() == Some(current.as_str())
-        && !list(folder, prefix).is_empty();
-    if unchanged && !force {
+    let unchanged = !force
+        && setting(db, FINGERPRINT_KEY).as_deref() == Some(current.as_str())
+        && last_intact(db, folder, prefix);
+    if unchanged {
         db.transaction(|tx| repo::set_setting(tx, CHECKED_KEY, &now.to_string()))?;
         return Ok(None);
     }
 
     fs::create_dir_all(folder)?;
-    let path = folder.join(file_name(prefix, now));
-    if path.exists() {
-        // two runs within one second: the existing copy is just as fresh
-        return Ok(Some(path));
+    let mut name = file_name(prefix, now);
+    let mut seq = 0u64;
+    while folder.join(&name).try_exists()? {
+        seq += 1;
+        let (y, mo, d, h, mi, s) = civil_utc(now);
+        name = format!("{prefix}{y:04}-{mo:02}-{d:02}_{h:02}-{mi:02}-{s:02}_{seq:08}.{EXTENSION}");
     }
+    let path = folder.join(&name);
     write_backup(&path, db, key)?;
+    let digest = checksum(&path)?;
     db.transaction(|tx| {
+        repo::set_setting(tx, FILE_KEY, &name)?;
+        repo::set_setting(tx, HASH_KEY, &digest)?;
         repo::set_setting(tx, LAST_KEY, &now.to_string())?;
         repo::set_setting(tx, CHECKED_KEY, &now.to_string())?;
         repo::set_setting(tx, FINGERPRINT_KEY, &current)
     })?;
-    rotate(folder, prefix, keep.max(1));
+    rotate(folder, prefix, keep.max(1), &path);
     Ok(Some(path))
 }
 
@@ -269,6 +304,25 @@ mod tests {
         unlocked.set_favorite(&mut db, &id, true).unwrap();
         assert!(copy(&mut db, &unlocked, 3000).is_some(), "flag changed");
         assert_eq!(list(dir.path(), prefix).len(), 3);
+
+        let latest = list(dir.path(), prefix).pop().unwrap();
+        fs::remove_file(latest).unwrap();
+        let replacement = copy(&mut db, &unlocked, 3100).unwrap();
+        fs::write(&replacement, b"damaged").unwrap();
+        let repaired = copy(&mut db, &unlocked, 3200).unwrap();
+        assert_ne!(replacement, repaired);
+        assert!(copy(&mut db, &unlocked, 3300).is_none());
+        unlocked.set_favorite(&mut db, &id, false).unwrap();
+        let next = copy(&mut db, &unlocked, 3400).unwrap();
+        assert_ne!(next, repaired);
+        let favorite = |file: &Path| {
+            let bytes = fs::read(file).unwrap();
+            let verified = crate::backup::verify(&bytes, "correct horse battery").unwrap();
+            verified.items[0].is_favorite
+        };
+        assert!(favorite(&repaired));
+        assert!(!favorite(&next));
+        assert_eq!(last_backup_at(&db), Some(base + 3400));
 
         // the copies were deleted by hand: make a new one even though nothing changed
         for file in list(dir.path(), prefix) {
